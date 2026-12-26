@@ -114,32 +114,44 @@ final class AdminController extends Controller
                 'password' => $validated['password'],
             ]);
 
-        if ($response->status() === 412) {
-            return back()->withInput([
-                'username' => $validated['username'],
-                'mfa_required' => true,
-            ])->withErrors(['login' => 'Enter the six-digit code from your authenticator app.']);
-        }
+        if ($response->failed()) {
+            $errorCode = $response->json('error');
 
-        if ($response->status() === 401 || $response->status() === 404) {
+            if ($errorCode === 'MFA_REQUIRED') {
+                return back()->withInput([
+                    'username' => $validated['username'],
+                    'mfa_required' => true,
+                ])->withErrors(['login' => 'Enter the six-digit code from your authenticator app.']);
+            }
+
+            if ($errorCode === 'INVALID_CREDENTIALS' || $errorCode === 'USER_NOT_FOUND') {
+                return back()->withInput(['username' => $validated['username']])
+                    ->withErrors(['login' => 'Username and password do not match.']);
+            }
+
+            if ($errorCode === 'ACCOUNT_DISABLED' || $errorCode === 'VERIFICATION_REQUIRED') {
+                return back()->withInput(['username' => $validated['username']])
+                    ->withErrors(['login' => $this->extractErrorMessage($response)]);
+            }
+
+            if ($errorCode === 'INVALID_CAPTCHA') {
+                return back()->withInput(['username' => $validated['username']])
+                    ->withErrors(['login' => 'Captcha verification failed. Please try again.']);
+            }
+
+            if ($errorCode === 'RATE_LIMITED' || $response->status() === 429) {
+                return back()->withInput(['username' => $validated['username']])
+                    ->withErrors(['login' => 'Too many requests. Please wait a moment and try again.']);
+            }
+
+            Log::warning('Backend login failed', ['status' => $response->status(), 'error' => $errorCode]);
+
             return back()->withInput(['username' => $validated['username']])
-                ->withErrors(['login' => 'Username and password do not match.']);
+                ->withErrors(['login' => $this->extractErrorMessage($response)]);
         }
 
-        if ($response->status() === 403) {
-            $detail = $response->json('detail');
-
-            return back()->withInput(['username' => $validated['username']])
-                ->withErrors(['login' => is_string($detail) && $detail !== '' ? $detail : 'This account must be verified before it can sign in.']);
-        }
-
-        if ($response->status() === 429) {
-            return back()->withInput(['username' => $validated['username']])
-                ->withErrors(['login' => 'Captcha verification failed. Please try again.']);
-        }
-
-        if ($response->failed() || ! is_string($response->json('auth_token'))) {
-            Log::warning('Backend login failed', ['status' => $response->status()]);
+        if (! is_string($response->json('auth_token'))) {
+            Log::warning('Backend login failed: missing auth_token', ['status' => $response->status()]);
 
             return back()->withInput(['username' => $validated['username']])
                 ->withErrors(['login' => 'The backend could not complete the sign-in.']);
@@ -391,21 +403,24 @@ final class AdminController extends Controller
             ->timeout(20)
             ->send($method, $path, ['query' => $query, 'json' => $body]);
 
-        if ($response->status() === 460 && $retry && $this->renewToken($request)) {
+        $errorCode = $response->json('error');
+
+        if ($errorCode === 'INVALID_SESSION' && $retry && $this->renewToken($request)) {
             return $this->api($request, $method, $path, $query, $body, false);
         }
 
-        if ($response->status() === 401 || $response->status() === 460) {
+        if ($response->status() === 401 || $errorCode === 'INVALID_SESSION') {
             $request->session()->invalidate();
             throw new HttpResponseException(
                 to_route('admin.index')->withErrors(['login' => 'Your session expired. Please sign in again.'])
             );
         }
 
-        if ($response->status() === 461 || $response->status() === 403) {
+        if ($response->status() === 403 || $errorCode === 'FORBIDDEN') {
             Log::warning('Admin API forbidden', [
                 'path' => $path,
                 'status' => $response->status(),
+                'error' => $errorCode,
                 'response' => $response->body(),
             ]);
             abort(403, $this->extractErrorMessage($response));
@@ -415,6 +430,7 @@ final class AdminController extends Controller
             Log::warning('Admin API request failed', [
                 'path' => $path,
                 'status' => $response->status(),
+                'error' => $errorCode,
                 'response' => $response->body(),
             ]);
             abort($response->status(), $this->extractErrorMessage($response));
@@ -477,7 +493,7 @@ final class AdminController extends Controller
                 ->withHeaders(['Authorization' => "Bearer {$token}"])
                 ->patch('/logout');
 
-            if ($response->failed() && $response->status() !== 460) {
+            if ($response->failed() && $response->status() !== 401 && $response->json('error') !== 'INVALID_SESSION') {
                 Log::warning('Backend logout failed', ['status' => $response->status()]);
             }
         } catch (\Throwable $exception) {
@@ -664,30 +680,26 @@ final class AdminController extends Controller
     {
         $json = $response->json();
         if (is_array($json)) {
-            $detail = $json['detail'] ?? null;
-            if (is_string($detail) && trim($detail) !== '') {
-                return $detail;
-            }
-            if (is_array($detail)) {
+            $errorCode = $json['error'] ?? null;
+            $message = $json['message'] ?? null;
+            $params = $json['params'] ?? null;
+
+            if ($errorCode === 'VALIDATION_ERROR' && is_array($params) && isset($params['fields']) && is_array($params['fields'])) {
                 $messages = [];
-                foreach ($detail as $item) {
+                foreach ($params['fields'] as $item) {
                     if (is_array($item)) {
-                        $msg = $item['msg'] ?? null;
-                        $loc = isset($item['loc']) && is_array($item['loc']) ? implode('.', array_slice($item['loc'], 1)) : null;
-                        if ($msg && $loc) {
-                            $messages[] = "{$loc}: {$msg}";
-                        } elseif ($msg) {
-                            $messages[] = (string) $msg;
+                        $msg = $item['message'] ?? null;
+                        $field = $item['field'] ?? null;
+                        if (is_string($msg) && $msg !== '') {
+                            $messages[] = is_string($field) && $field !== '' ? "{$field}: {$msg}" : $msg;
                         }
-                    } elseif (is_string($item)) {
-                        $messages[] = $item;
                     }
                 }
                 if (! empty($messages)) {
                     return implode('; ', $messages);
                 }
             }
-            $message = $json['message'] ?? null;
+
             if (is_string($message) && trim($message) !== '') {
                 return $message;
             }
